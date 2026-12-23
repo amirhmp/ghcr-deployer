@@ -5,7 +5,7 @@ export const client = hc<AppType>('/')
 export const api = client.api
 
 export type Deployment = InferResponseType<typeof api.deployments.$get, 200>[number]
-export type Repo = InferResponseType<(typeof api.tokens)[':id']['repos']['$get'], 200>[number]
+export type Repo = InferResponseType<(typeof api.tokens)[':id']['repos']['$get'], 200>['repos'][number]
 export type Package = InferResponseType<typeof api.packages.$get, 200>['packages'][number]
 export type Version = InferResponseType<typeof api.versions.$get, 200>[number]
 

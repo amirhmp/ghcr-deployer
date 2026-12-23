@@ -111,7 +111,7 @@ const tokens = new Hono()
   })
   .get('/:id/repos', idParam, async (c) => {
     const token = await tokenFor(c.req.valid('param').id)
-    const [repos, selected] = await Promise.all([
+    const [{ repos, warnings }, selected] = await Promise.all([
       github.listRepos(token.value),
       db.repo.findMany({ where: { tokenId: token.id } }),
     ])
@@ -119,9 +119,12 @@ const tokens = new Hono()
     const listed = new Set(repos.map((r) => r.fullName))
     // Selected repos stay visible even if GitHub no longer lists them, so they can be unticked.
     const missing = selected.filter((r) => !listed.has(r.fullName)).map((r) => ({ ...r, ownerType: r.ownerType as github.OwnerType }))
-    return c.json([...repos, ...missing].map(({ fullName, owner, ownerType, private: isPrivate }) => ({
-      fullName, owner, ownerType, private: isPrivate, selected: chosen.has(fullName),
-    })))
+    return c.json({
+      repos: [...repos, ...missing].map(({ fullName, owner, ownerType, private: isPrivate }) => ({
+        fullName, owner, ownerType, private: isPrivate, selected: chosen.has(fullName),
+      })),
+      warnings,
+    })
   })
   .put(
     '/:id/repos',

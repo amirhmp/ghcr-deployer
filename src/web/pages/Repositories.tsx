@@ -16,11 +16,11 @@ function RepoPicker({ tokenId }: { tokenId: number }) {
   })
   const [search, setSearch] = useState('')
   const [draft, setDraft] = useState<Set<string> | null>(null)
-  const selected = draft ?? new Set(repos.data?.filter((r) => r.selected).map((r) => r.fullName))
+  const selected = draft ?? new Set(repos.data?.repos.filter((r) => r.selected).map((r) => r.fullName))
 
   const save = useMutation({
     mutationFn: () => {
-      const chosen = repos.data!.filter((r) => selected.has(r.fullName))
+      const chosen = repos.data!.repos.filter((r) => selected.has(r.fullName))
       return unwrap(api.tokens[':id'].repos.$put({ param, json: { repos: chosen.map(({ selected: _, ...r }) => r) } }))
     },
     onSuccess: () => setDraft(null),
@@ -31,7 +31,7 @@ function RepoPicker({ tokenId }: { tokenId: number }) {
     if (!next.delete(repo.fullName)) next.add(repo.fullName)
     setDraft(next)
   }
-  const visible = repos.data?.filter((r) => r.fullName.toLowerCase().includes(search.toLowerCase()))
+  const visible = repos.data?.repos.filter((r) => r.fullName.toLowerCase().includes(search.toLowerCase()))
 
   return (
     <>
@@ -41,6 +41,9 @@ function RepoPicker({ tokenId }: { tokenId: number }) {
           Save ({selected.size})
         </Button>
       </div>
+      {repos.data?.warnings.map((warning) => (
+        <Card key={warning} role="alert" className="text-sm">{warning}</Card>
+      ))}
       <Status query={repos} empty={visible?.length === 0 && 'No repositories found'} />
       {!!visible?.length && (
         <Card className="divide-y divide-border p-0">

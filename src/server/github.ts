@@ -46,11 +46,12 @@ async function request(token: string, url: string): Promise<Response> {
 }
 
 /** Follows the Link header, up to maxPages pages of 100 items. */
-async function paginate<T>(token: string, path: string, maxPages = 10): Promise<T[]> {
+async function paginate<T>(token: string, path: string, maxPages = 10, onPage?: (headers: Headers) => void): Promise<T[]> {
   const items: T[] = []
   let url: string | undefined = `${config.githubApi}${path}${path.includes('?') ? '&' : '?'}per_page=100`
   for (let page = 0; url && page < maxPages; page++) {
     const res = await request(token, url)
+    onPage?.(res.headers)
     items.push(...((await res.json()) as T[]))
     const next: string | undefined = res.headers.get('link')?.match(/<([^>]+)>;\s*rel="next"/)?.[1]
     // Never send the token to another origin.
@@ -66,17 +67,36 @@ export async function identify(token: string) {
   return { login: user.login, scopes }
 }
 
-export async function listRepos(token: string): Promise<RepoInfo[]> {
+/** Why GitHub may be leaving repositories out without returning an error. */
+function hiddenRepoWarnings(headers: Headers) {
+  const warnings: string[] = []
+  const scopes = headers.get('x-oauth-scopes')
+  if (scopes !== null && !scopes.split(',').some((s) => s.trim() === 'repo')) {
+    warnings.push('This token lacks the repo scope, so private repositories are hidden. Add the scope on GitHub.')
+  }
+  if (headers.get('x-github-sso')?.startsWith('partial-results')) {
+    warnings.push('Some organizations require SSO. On GitHub, open the token, choose Configure SSO and authorize them.')
+  }
+  return warnings
+}
+
+export async function listRepos(token: string): Promise<{ repos: RepoInfo[]; warnings: string[] }> {
+  const warnings = new Set<string>()
   const repos = await paginate<{ full_name: string; private: boolean; owner: { login: string; type: OwnerType } }>(
     token,
     '/user/repos?sort=pushed',
+    10,
+    (headers) => hiddenRepoWarnings(headers).forEach((w) => warnings.add(w)),
   )
-  return repos.map((r) => ({
-    fullName: r.full_name,
-    owner: r.owner.login,
-    ownerType: r.owner.type,
-    private: r.private,
-  }))
+  return {
+    repos: repos.map((r) => ({
+      fullName: r.full_name,
+      owner: r.owner.login,
+      ownerType: r.owner.type,
+      private: r.private,
+    })),
+    warnings: [...warnings],
+  }
 }
 
 interface Owner {

@@ -172,7 +172,7 @@ try {
   assert.ok(!readFileSync(dbFile).includes(TOKEN))
   ok('token is validated, encrypted at rest and never returned')
 
-  const repos = await call('GET', `/tokens/${tokenId}/repos`)
+  const { repos } = await call('GET', `/tokens/${tokenId}/repos`)
   await call('PUT', `/tokens/${tokenId}/repos`, { repos: repos.map(({ selected: _, ...r }: any) => r) })
   assert.equal((await call('GET', '/packages')).packages[0].name, 'demo')
   ok('repositories and packages load')
