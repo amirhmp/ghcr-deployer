@@ -1,6 +1,6 @@
 /**
  * End to end test against a real Docker daemon, with a fake GitHub API and a fake private registry.
- * Needs: docker (containerd image store, default since Docker 29), gcc, and `npm run build` first.
+ * Needs: docker with compose (containerd image store, default since Docker 29), gcc, and `npm run build` first.
  */
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import Database from 'better-sqlite3'
+import { formatDotenv, parseDotenv } from '../src/shared/dotenv'
 
 const [APP, GH, REG] = [3999, 5056, 5055]
 const TOKEN = 'ghp_faketoken1234567890'
@@ -112,7 +113,11 @@ const cleanup = () => {
   try {
     const ids = docker('ps', '-aq', '--filter', `name=${NAME}`)
     if (ids) docker('rm', '-fv', ...ids.split('\n'))
-    docker('volume', 'rm', '-f', `${NAME}-data`)
+    docker('volume', 'rm', '-f', `${NAME}_data`)
+    docker('network', 'rm', `${NAME}-net`)
+  } catch {}
+  try {
+    docker('rmi', '-f', 'ghcrd-e2e-side:1')
   } catch {}
 }
 
@@ -123,6 +128,9 @@ const v1 = buildImage('1.0.0')
 const v2 = buildImage('1.1.0')
 const broken = buildImage('2.0.0', true)
 publish(v1, '1.0.0', 'latest')
+// A second service with its own image, which must be left as the compose file names it.
+writeFileSync(path.join(work, '1.0.0', 'Dockerfile'), 'FROM scratch\nCOPY app /app\nCMD ["/app"]\n')
+docker('build', '--provenance=false', '-t', 'ghcrd-e2e-side:1', path.join(work, '1.0.0'))
 github.listen(GH)
 registry.listen(REG)
 
@@ -177,81 +185,184 @@ try {
   assert.equal((await call('GET', '/packages')).packages[0].name, 'demo')
   ok('repositories and packages load')
 
-  await call('POST', '/deployments', {
-    tokenId, owner: 'Octo', ownerType: 'User', name: 'demo', containerName: NAME,
-    trackMode: 'tag', trackTag: 'latest', autoDeploy: false,
-    run: { ports: ['127.0.0.1:18080:80'], env: ['MINE=keep'], volumes: [`${NAME}-data:/data`] },
-  }, 201)
+  const COMPOSE = `
+services:
+  web:
+    image: example.com/ignored:nope
+    build: ./ignored
+    env_file: .env
+    environment:
+      FROM_REF: \${PLAIN}
+    ports: ['127.0.0.1:18080:80']
+    volumes: ['data:/data']
+    networks: [edge]
+  side:
+    image: ghcrd-e2e-side:1
+volumes:
+  data:
+networks:
+  edge:
+    external: true
+    name: ${NAME}-net
+`
+  const SECRET = `p@ss "word" $HOME \\ # 'x'`
+  const DOTENV = [
+    '# comment',
+    'export PLAIN=hello # trailing',
+    `SECRET='${SECRET.replaceAll("'", "\\'")}'`,
+    'MULTI="line1\nline2"',
+    'REF=${PLAIN}-ref',
+    'QUOTED="a \\"b\\" \\$c"',
+    'EMPTY=',
+  ].join('\n')
+  const vars = parseDotenv(DOTENV).map((v) => ({ ...v, secret: v.key === 'SECRET' }))
+  const stack = { compose: COMPOSE, env: vars }
+  const base = { tokenId, owner: 'Octo', ownerType: 'User', name: 'demo', containerName: NAME, trackMode: 'tag', trackTag: 'latest', autoDeploy: false }
+  const inspectBody = { project: NAME, owner: 'Octo', packageName: 'demo', stack }
+
+  let found = await call('POST', '/compose/inspect', inspectBody)
+  assert.deepEqual(found.services.sort(), ['side', 'web'])
+  assert.equal(found.service, null)
+  assert.deepEqual(found.networks, [{ name: `${NAME}-net`, exists: false }])
+  docker('network', 'create', `${NAME}-net`)
+  found = await call('POST', '/compose/inspect', inspectBody)
+  assert.equal(found.networks[0].exists, true)
+  assert.match((await call('POST', '/deployments', { ...base, stack }, 400)).error, /Choose which service/)
+  const relative = { compose: 'services:\n  web:\n    volumes: ["./data:/data"]\n', service: 'web' }
+  assert.match((await call('POST', '/deployments', { ...base, stack: relative }, 400)).error, /relative/)
+  const leak = { compose: 'services:\n  web:\n    environment:\n      K: ${APP_PASSWORD:?not inherited}\n', service: 'web' }
+  assert.match((await call('POST', '/deployments', { ...base, stack: leak }, 400)).error, /not inherited/)
+  ok('compose files are checked: service choice, external network, local paths, no inherited variables')
+
+  await call('POST', '/deployments', { ...base, stack: { ...stack, service: 'web' } }, 201)
   let d = await deployment()
   assert.equal(d.latestDigest, v1)
-  assert.equal(d.updateAvailable, true)
+  assert.equal(d.configured, true)
+  const saved = (await call('GET', `/deployments/${d.id}/stack`)).stack
+  assert.equal(saved.env.find((v: any) => v.key === 'SECRET').value, undefined)
+  assert.ok(!JSON.stringify(saved).includes('p@ss'))
+  assert.ok(!readFileSync(dbFile).includes('p@ss'))
+  assert.ok(!readFileSync(dbFile).includes('example.com/ignored'))
+  const keep = saved.env.map(({ key, value, literal, secret }: any) => ({ key, value, literal, secret }))
+  const unmask = keep.map((v: any) => ({ ...v, secret: false }))
+  assert.match((await call('PUT', `/deployments/${d.id}/stack`, { env: unmask }, 400)).error, /is a secret/)
+  const echo = 'services:\n  web:\n    networks: [n]\nnetworks:\n  n:\n    external: true\n    name: ${SECRET}\n'
+  const echoed = await call('POST', '/compose/inspect', { ...inspectBody, deploymentId: d.id, stack: { compose: echo } })
+  assert.ok(!JSON.stringify(echoed).includes('p@ss'))
+  // A table edit of a value with a reference keeps it working, quotes included.
+  const edited = parseDotenv('B=1\nA=${B}').map((v) => (v.key === 'A' ? { ...v, value: 'say "${B}"' } : v))
+  assert.equal(formatDotenv(edited), 'B="1"\nA="say \\"${B}\\""\n')
+  ok('secrets are stored encrypted, never returned and cannot be unmasked')
 
-  await call('POST', `/deployments/${d.id}/deploy`, {}, 202)
-  let result = await settled(1)
+  const deployAndWait = async (events: number, body: object = {}) => {
+    await call('POST', `/deployments/${d.id}/deploy`, body, 202)
+    return settled(events)
+  }
+  const WEB = `${NAME}-web-1`
+  const envOf = (c: any) => Object.fromEntries(c.Config.Env.map((e: string) => [e.slice(0, e.indexOf('=')), e.slice(e.indexOf('=') + 1)]))
+  let result = await deployAndWait(1)
   assert.equal(result.event.status, 'success', result.event.message)
-  const first = inspect(NAME)
-  const cache = (c: any) => c.Mounts.find((m: any) => m.Destination === '/cache').Name
-  assert.ok(first.State.Running)
+  const first = inspect(WEB)
+  const env = envOf(first)
+  assert.equal(env.PLAIN, 'hello')
+  assert.equal(env.FROM_REF, 'hello')
+  assert.equal(env.SECRET, SECRET)
+  assert.equal(env.MULTI, 'line1\nline2')
+  assert.equal(env.REF, 'hello-ref')
+  assert.equal(env.QUOTED, 'a "b" $c')
+  assert.equal(env.EMPTY, '')
+  assert.ok(first.Config.Image.endsWith(`/octo/demo@${v1}`))
+  assert.ok(first.NetworkSettings.Networks[`${NAME}-net`])
   assert.ok(pulls > 0)
-  ok('first deploy pulls with the token and starts the container')
+  const side = inspect(`${NAME}-side-1`).Id
+  ok('first deploy runs the package image with the exact .env values on the external network')
 
   publish(v2, '1.1.0', 'latest')
   await call('PATCH', `/deployments/${d.id}`, { autoDeploy: true })
   await call('POST', `/deployments/${d.id}/check`)
   result = await settled(2)
   assert.equal(result.event.status, 'success', result.event.message)
-  let now = inspect(NAME)
+  let now = inspect(WEB)
   assert.notEqual(now.Id, first.Id)
-  assert.ok(now.Config.Env.includes('MINE=keep'))
-  assert.ok(now.Config.Env.includes('IMAGE_VERSION=1.1.0'))
-  assert.equal(now.HostConfig.PortBindings['80/tcp'][0].HostPort, '18080')
-  assert.equal(cache(now), cache(first))
-  assert.ok(now.Mounts.some((m: any) => m.Name === `${NAME}-data`))
-  ok('new release auto deploys, keeping env, ports and volumes')
+  assert.equal(envOf(now).IMAGE_VERSION, '1.1.0')
+  assert.equal(inspect(`${NAME}-side-1`).Id, side)
+  ok('new release auto deploys and leaves the other service alone')
 
-  const good = now.Id
   publish(broken, '2.0.0', 'latest')
   await call('POST', `/deployments/${d.id}/check`)
   result = await settled(3)
   assert.equal(result.event.status, 'rolled_back', result.event.message)
   assert.match(result.event.message, /boom/)
-  now = inspect(NAME)
-  assert.equal(now.Id, good)
+  now = inspect(WEB)
   assert.ok(now.State.Running)
-  assert.equal(docker('ps', '-a', '--filter', `name=${NAME}-previous`, '-q'), '')
-  ok('broken release is rolled back to the previous container')
+  assert.equal(envOf(now).IMAGE_VERSION, '1.1.0')
+  ok('broken release is rolled back to the previous image')
 
   await call('POST', `/deployments/${d.id}/check`)
   await sleep(1000)
   assert.equal((await call('GET', `/deployments/${d.id}/events`)).length, 3)
   ok('broken release is not retried automatically')
 
+  // New files that do not work: the last working files come back.
+  const crashing = COMPOSE.replace('    env_file: .env\n', '    env_file: .env\n    command: ["/app", "crash"]\n')
+  await call('PUT', `/deployments/${d.id}/stack`, { compose: crashing, env: keep.map((v: any) => (v.key === 'PLAIN' ? { ...v, value: 'changed' } : v)) })
+  d = await deployment()
+  assert.equal(d.configPending, true)
+  result = await deployAndWait(4, { digest: d.currentDigest })
+  assert.equal(result.event.status, 'rolled_back', result.event.message)
+  assert.equal(envOf(inspect(WEB)).PLAIN, 'hello')
+  assert.equal(result.d.configPending, true)
+  assert.equal(result.d.autoDeploy, true)
+  ok('broken new files are rolled back to the last working ones')
+
+  await call('PUT', `/deployments/${d.id}/stack`, { compose: COMPOSE, env: keep.map((v: any) => (v.key === 'SECRET' ? { ...v, value: 'rotated-secret' } : v)) })
+  result = await deployAndWait(5, { digest: d.currentDigest })
+  assert.equal(result.event.status, 'success', result.event.message)
+  assert.equal(envOf(inspect(WEB)).SECRET, 'rotated-secret')
+  assert.equal(result.d.configPending, false)
+  ok('a secret can be replaced and applied')
+
   const response = await call('POST', `/deployments/${d.id}/deploy`, { digest: v1 }, 202)
   assert.equal(response.pinned, true)
-  result = await settled(4)
+  result = await settled(6)
   assert.equal(result.event.status, 'success', result.event.message)
   assert.equal(result.d.autoDeploy, false)
-  assert.ok(inspect(NAME).Config.Env.includes('IMAGE_VERSION=1.0.0'))
+  assert.equal(envOf(inspect(WEB)).IMAGE_VERSION, '1.0.0')
   ok('an older release can be deployed manually, which turns auto deploy off')
 
-  const before = inspect(NAME).Id
+  const before = inspect(WEB).Id
   blobs.delete(v2)
   docker('rmi', '-f', `localhost:${REG}/octo/demo@${v2}`)
   await call('POST', `/deployments/${d.id}/deploy`, { digest: v2 }, 202)
-  result = await settled(5)
+  result = await settled(7)
   assert.equal(result.event.status, 'failed', result.event.message)
-  assert.equal(inspect(NAME).Id, before)
+  assert.equal(inspect(WEB).Id, before)
   ok('a failed pull leaves the running container untouched')
 
+  // A container made by hand, holding the name and port the compose file wants.
   await call('DELETE', `/deployments/${d.id}`)
-  await call('POST', '/deployments', {
-    tokenId, owner: 'Octo', ownerType: 'User', name: 'demo', containerName: NAME,
-    trackMode: 'semver', autoDeploy: false, run: {},
-  }, 201)
+  docker('rm', '-f', WEB, `${NAME}-side-1`)
+  docker('run', '-d', '--name', NAME, '-p', '127.0.0.1:18080:80', `localhost:${REG}/octo/demo@${v1}`)
+  const manual = inspect(NAME).Id
+  const named = COMPOSE.replace('  web:\n', `  web:\n    container_name: ${NAME}\n`)
+  const bad = named.replace('    env_file: .env\n', '    env_file: .env\n    command: ["/app", "crash"]\n')
+  await call('POST', '/deployments', { ...base, trackMode: 'semver', stack: { compose: bad, service: 'web', env: vars } }, 201)
   d = await deployment()
   assert.equal(d.currentDigest, v1)
   assert.equal(d.latestTags, '2.0.0, latest')
-  ok('an existing container is adopted, and version tracking picks the highest')
+  result = await deployAndWait(1, { digest: v1 })
+  assert.equal(result.event.status, 'rolled_back', result.event.message)
+  assert.equal(inspect(NAME).Id, manual)
+  assert.ok(inspect(NAME).State.Running)
+  ok('if taking over an existing container fails, it is restored')
+
+  await call('PUT', `/deployments/${d.id}/stack`, { compose: named })
+  result = await deployAndWait(2, { digest: v1 })
+  assert.equal(result.event.status, 'success', result.event.message)
+  assert.notEqual(inspect(NAME).Id, manual)
+  assert.equal(inspect(NAME).Config.Labels['com.docker.compose.project'], NAME)
+  assert.equal(docker('ps', '-a', '--filter', `name=${NAME}-previous`, '-q'), '')
+  ok('an existing container is adopted and replaced by the compose one')
   console.log('All tests passed')
 } finally {
   server.kill()

@@ -8,23 +8,18 @@ export class DockerError extends Error {
 }
 
 interface Options {
-  body?: unknown
   headers?: Record<string, string>
   timeoutMs?: number
 }
 
-function call(method: string, path: string, { body, headers, timeoutMs = 60_000 }: Options = {}) {
+function call(method: string, path: string, { headers, timeoutMs = 60_000 }: Options = {}) {
   return new Promise<Buffer>((resolve, reject) => {
-    const payload = body === undefined ? undefined : JSON.stringify(body)
     const req = http.request(
       {
         socketPath: config.dockerSocket,
         method,
         path,
-        headers: {
-          ...headers,
-          ...(payload && { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }),
-        },
+        headers,
       },
       (res) => {
         const chunks: Buffer[] = []
@@ -45,7 +40,7 @@ function call(method: string, path: string, { body, headers, timeoutMs = 60_000 
     )
     req.setTimeout(timeoutMs, () => req.destroy(new Error(`Docker request timed out: ${method} ${path}`)))
     req.on('error', reject)
-    req.end(payload)
+    req.end()
   })
 }
 
@@ -58,55 +53,33 @@ const orNull = <T>(promise: Promise<T>) =>
     throw error
   })
 
-export interface ContainerConfig {
-  Hostname?: string
-  User?: string
-  Env?: string[] | null
-  Cmd?: string[] | null
-  Entrypoint?: string[] | null
-  WorkingDir?: string
-  Labels?: Record<string, string> | null
-  ExposedPorts?: Record<string, object> | null
-  Healthcheck?: object | null
-  StopSignal?: string
-  Tty?: boolean
-  OpenStdin?: boolean
-  Image?: string
-}
-
-export interface HostConfig {
-  AutoRemove?: boolean
-  Binds?: string[] | null
-  Mounts?: { Target: string }[] | null
-  NetworkMode?: string
-  PortBindings?: Record<string, { HostIp?: string; HostPort: string }[]> | null
-  RestartPolicy?: { Name: string; MaximumRetryCount?: number }
-  [key: string]: unknown
+export interface ContainerSummary {
+  Id: string
+  Names: string[]
+  ImageID: string
+  State: string
+  Labels: Record<string, string>
 }
 
 export interface ContainerInspect {
   Id: string
-  Name: string
   Image: string
   RestartCount: number
   State: { Running: boolean; Restarting: boolean; ExitCode: number; Health?: { Status: string } }
-  Config: ContainerConfig
-  HostConfig: HostConfig
-  Mounts: { Type: string; Name?: string; Destination: string; RW: boolean }[]
-  NetworkSettings: { Networks: Record<string, { Aliases?: string[] | null; IPAMConfig?: object | null }> }
+  HostConfig: { AutoRemove?: boolean }
 }
 
 export interface ImageInspect {
   Id: string
   RepoDigests?: string[]
-  Config: ContainerConfig
 }
 
 const id = encodeURIComponent
 
 export const docker = {
   listContainers: () =>
-    json<{ Id: string; Names: string[]; Image: string; State: string }[]>('GET', '/containers/json?all=1'),
+    json<ContainerSummary[]>('GET', '/containers/json?all=1'),
+  inspectNetwork: (name: string) => orNull(json<object>('GET', `/networks/${id(name)}`)),
   inspectContainer: (name: string) => orNull(json<ContainerInspect>('GET', `/containers/${id(name)}/json`)),
   inspectImage: (ref: string) => orNull(json<ImageInspect>('GET', `/images/${ref}/json`)),
 
@@ -128,7 +101,6 @@ export const docker = {
     }
   },
 
-  create: (name: string, spec: object) => json<{ Id: string }>('POST', `/containers/create?name=${id(name)}`, { body: spec }),
   start: (name: string) => call('POST', `/containers/${id(name)}/start`),
   stop: (name: string) => call('POST', `/containers/${id(name)}/stop?t=20`),
   rename: (name: string, to: string) => call('POST', `/containers/${id(name)}/rename?name=${id(to)}`),

@@ -3,38 +3,32 @@ import { Package as PackageIcon } from 'lucide-react'
 import { useState } from 'react'
 import { toast } from 'sonner'
 import { api, type Package, unwrap } from '../api'
+import { draftFrom, StackFields, stackInput } from '../components/StackFields'
 import { Button } from '../components/ui/button'
 import { Card } from '../components/ui/card'
 import { Dialog } from '../components/ui/dialog'
-import { Field, Input, Select, Textarea } from '../components/ui/input'
+import { Field, Input, Select } from '../components/ui/input'
 import { Switch } from '../components/ui/switch'
 import { Status } from './shared'
 import { Versions } from './Versions'
 
-const split = (text: string) => text.split('\n').map((l) => l.trim()).filter(Boolean)
+/** Compose project names allow only these characters. */
+const slug = (name: string) => name.toLowerCase().replace(/[^a-z0-9_-]/g, '-').replace(/^[_-]+/, '')
 
 function NewDeployment({ pkg, onClose }: { pkg: Package; onClose: () => void }) {
-  const containers = useQuery({ queryKey: ['containers'], queryFn: () => unwrap(api.containers.$get()) })
   const [form, setForm] = useState({
-    containerName: pkg.name.split('/').pop()!.toLowerCase(),
+    containerName: slug(pkg.name.split('/').pop()!),
     trackMode: 'tag' as 'tag' | 'semver' | 'newest',
     trackTag: 'latest',
     autoDeploy: false,
-    ports: '',
-    env: '',
-    volumes: '',
-    network: '',
-    restart: 'unless-stopped' as 'no' | 'always' | 'unless-stopped' | 'on-failure',
   })
+  const [stack, setStack] = useState(() => draftFrom())
   const set = (patch: Partial<typeof form>) => setForm((f) => ({ ...f, ...patch }))
-  const exists = containers.data?.find((c) => c.name === form.containerName)
 
   const create = useMutation({
     mutationFn: () => {
-      const { ports, env, volumes, network, restart, ...rest } = form
-      const run = { ports: split(ports), env: split(env), volumes: split(volumes), network, restart }
       const { tokenId, owner, ownerType, name } = pkg
-      return unwrap(api.deployments.$post({ json: { ...rest, tokenId, owner, ownerType, name, run } }))
+      return unwrap(api.deployments.$post({ json: { ...form, tokenId, owner, ownerType, name, stack: stackInput(stack) } }))
     },
     onSuccess: () => {
       toast.success('Deployment added. Open the Deployments tab to deploy it.')
@@ -43,7 +37,7 @@ function NewDeployment({ pkg, onClose }: { pkg: Package; onClose: () => void }) 
   })
 
   return (
-    <Dialog title={`Deploy ${pkg.owner}/${pkg.name}`} description="Choose the container and which releases to follow." onClose={onClose}>
+    <Dialog title={`Deploy ${pkg.owner}/${pkg.name}`} description="Upload your files and choose which releases to follow." onClose={onClose}>
       <form
         className="grid gap-3"
         onSubmit={(e) => {
@@ -51,13 +45,13 @@ function NewDeployment({ pkg, onClose }: { pkg: Package; onClose: () => void }) 
           create.mutate()
         }}
       >
-        <Field label="Container name">
-          <Input list="containers" required value={form.containerName} onChange={(e) => set({ containerName: e.target.value })} />
-          <datalist id="containers">
-            {containers.data?.map((c) => <option key={c.name} value={c.name}>{c.image}</option>)}
-          </datalist>
+        <Field label="Stack name (Compose project)">
+          <Input required value={form.containerName} onChange={(e) => set({ containerName: e.target.value })} />
         </Field>
-        {containers.error && <p className="text-sm text-destructive">{containers.error.message}</p>}
+        <p className="text-xs text-muted-foreground">
+          If this stack already runs on the host, use the same project name so its volumes are reused.
+        </p>
+        <StackFields draft={stack} onChange={setStack} project={form.containerName} owner={pkg.owner} packageName={pkg.name} />
         <div className="grid gap-3 sm:grid-cols-2">
           <Field label="Follow">
             <Select value={form.trackMode} onChange={(e) => set({ trackMode: e.target.value as typeof form.trackMode })}>
@@ -76,35 +70,7 @@ function NewDeployment({ pkg, onClose }: { pkg: Package; onClose: () => void }) 
           <Switch checked={form.autoDeploy} onCheckedChange={(autoDeploy) => set({ autoDeploy })} />
           Redeploy automatically when a new release appears
         </label>
-        {exists ? (
-          <p className="rounded-md bg-muted p-3 text-sm">
-            <b>{exists.name}</b> already exists ({exists.state}). It will be recreated with its current ports,
-            environment, volumes and networks; only the image changes.
-          </p>
-        ) : (
-          <>
-            <Field label="Ports (one per line)">
-              <Textarea placeholder="8080:80" value={form.ports} onChange={(e) => set({ ports: e.target.value })} />
-            </Field>
-            <Field label="Environment (one per line)">
-              <Textarea placeholder="NODE_ENV=production" value={form.env} onChange={(e) => set({ env: e.target.value })} />
-            </Field>
-            <Field label="Volumes (one per line)">
-              <Textarea placeholder="app-data:/data" value={form.volumes} onChange={(e) => set({ volumes: e.target.value })} />
-            </Field>
-            <div className="grid gap-3 sm:grid-cols-2">
-              <Field label="Network (optional)">
-                <Input value={form.network} onChange={(e) => set({ network: e.target.value })} />
-              </Field>
-              <Field label="Restart policy">
-                <Select value={form.restart} onChange={(e) => set({ restart: e.target.value as typeof form.restart })}>
-                  {['unless-stopped', 'always', 'on-failure', 'no'].map((r) => <option key={r}>{r}</option>)}
-                </Select>
-              </Field>
-            </div>
-          </>
-        )}
-        <Button type="submit" disabled={create.isPending}>Add deployment</Button>
+        <Button type="submit" disabled={!stack.compose || create.isPending}>Add deployment</Button>
       </form>
     </Dialog>
   )

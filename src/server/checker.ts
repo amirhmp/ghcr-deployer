@@ -27,7 +27,7 @@ export async function check(deploymentId: number) {
     })
     // Re-read: the user may have pinned or deployed something while GitHub was answering.
     const now = await db.deployment.findUniqueOrThrow({ where: { id: d.id } })
-    if (now.autoDeploy && latest.digest !== now.currentDigest && latest.digest !== now.failedDigest) {
+    if (now.autoDeploy && now.stack && latest.digest !== now.currentDigest && latest.digest !== now.failedDigest) {
       await deploy(d.id, latest, 'auto')
     }
   } catch (error) {

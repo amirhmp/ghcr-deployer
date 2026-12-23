@@ -10,7 +10,7 @@ The compose file does not publish a port. It joins the external Docker network `
 
 ```sh
 docker network create proxy   # once, if it does not exist yet
-cp .env.example .env          # set APP_PASSWORD
+cp .env.example .env          # set APP_PASSWORD and ENCRYPTION_KEY
 docker compose up -d --build
 ```
 
@@ -38,9 +38,9 @@ server {
 
 1. **Tokens**: add one or more *classic* tokens with `read:packages` (plus `repo` to list private repositories).
 2. **Repositories**: tick the repositories you care about and save.
-3. **Packages**: choose **Set up deployment**. Pick an existing container or enter settings for a new one.
+3. **Packages**: choose **Set up deployment**. Upload a compose file and, if you need one, a `.env` file. Tick the variables that are secrets.
 4. **Settings**: choose how often to check for new releases (minimum 1 minute).
-5. **Deployments**: deploy, check now, switch auto deploy on, or open **Other releases** to deploy any version.
+5. **Deployments**: deploy, check now, switch auto deploy on, open **Files** to change the compose file or variables, or open **Other releases** to deploy any version.
 
 A "release" here means a new image in GHCR, not a GitHub Release entry. Each deployment follows one of:
 
@@ -50,29 +50,36 @@ A "release" here means a new image in GHCR, not a GitHub Release entry. Each dep
 | Highest version number | the highest semver tag, ignoring pre-releases |
 | Most recently published | the newest tagged image |
 
+## Compose file and .env
+
+- The compose file is run with `docker compose`, using the stack name as project name. To take over a stack that already runs, use its project name, so its volumes are reused.
+- One service runs the package. Its `image` and `build` are ignored. With several services you choose which one; the others run as written and their images must be public or already on the host.
+- External networks and volumes are used as declared. They must already exist.
+- Only the two files are uploaded, so relative paths (`./config`, `~/data`) and extra `env_file`s do not work. Use named volumes or absolute host paths.
+- `.env` works as usual: a variable reaches a container only through `${NAME}` or `env_file: .env`.
+- Variables marked secret are never sent back to the browser; you can only replace them. They are hidden in error messages and logs shown by the app, but anyone with access to the Docker host can see them with `docker inspect`.
+
 ## How redeploy and rollback work
 
 1. Pull the new image by digest. If this fails, nothing is touched.
-2. Stop the running container and rename it to `<name>-previous-<time>`.
-3. Create the new one with the same settings. Values that only came from the old image (env, command, labels) are dropped so the new image's defaults apply.
-4. Wait for the healthcheck to pass or, without one, for 10 seconds with no exit or restart.
-5. On success remove the old container. Otherwise remove the new one and restore the old one.
+2. Run `docker compose up` with that image. A container with the needed name that Compose did not create is renamed to `<name>-previous-<time>` first.
+3. Wait for the healthcheck to pass or, without one, for 10 seconds with no exit or restart.
+4. If it fails, run the files of the last successful deploy with the previous image again, or restore the renamed container.
 
-A release that failed is not retried automatically. Deploying a version other than the tracked latest turns auto deploy off.
+A release that failed is not retried automatically. Deploying a version other than the tracked latest turns auto deploy off. Saved file changes apply on the next deploy (**Apply changes**).
 
 ## Good to know
 
 - **Security:** access to the Docker socket is equivalent to root on the host. Keep the app private.
-- Tokens are encrypted with a key in the data volume (or `APP_SECRET`). Anyone who can read both can decrypt them.
-- Redeploying means a short downtime. Rollback restores the container, **not data** changed by the new version, such as database migrations.
-- Docker Compose services: the container is replaced, but your compose file still names the old image, so a later `docker compose up` can switch back.
-- Settings entered in the form are used only when the container does not exist. An existing container's settings win.
-- If the host dies mid-deploy, rename the `-previous-` container back by hand.
+- Tokens, compose files and variables are encrypted with `ENCRYPTION_KEY`. Without it, a key file in the data volume is used, which protects nothing from someone who can read the volume. Setting the key later re-encrypts existing data on the next start.
+- Redeploying means a short downtime. Rollback restores containers, **not data** changed by the new version, such as database migrations.
+- **Upgrading from 1.1:** the old form settings are removed. Upload a compose file for each deployment (**Files**) before it can be deployed again; running containers are not touched until then.
+- If the host dies mid-deploy, rename any `-previous-` container back by hand.
 - The app refuses to redeploy itself. It manages the one Docker host it runs on.
 
 ## Develop
 
-Needs Node 22.
+Needs Node 22 and Docker with the Compose plugin.
 
 ```sh
 npm install

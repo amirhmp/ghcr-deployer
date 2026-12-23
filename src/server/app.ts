@@ -7,10 +7,14 @@ import { check, getInterval, rescheduleScheduler, saveInterval } from './checker
 import { config, MIN_INTERVAL_SECONDS } from './config'
 import { createSession, decrypt, encrypt, passwordMatches, validSession } from './crypto'
 import { db } from './db'
-import { busy, deploy, imageName } from './deploy'
+import { resolve } from './compose'
+import { busy, deploy, foreignContainers, imageName, projectName, serviceContainers } from './deploy'
 import { docker } from './docker'
 import * as github from './github'
-import { runConfigSchema } from './spec'
+import {
+  externalNetworks, mergeStack, missingNetworks, openStack, publicStack, redact, sealStack, stackInput, StackError,
+  suggestService, validateStack, type Stack,
+} from './stack'
 
 const COOKIE = 'session'
 
@@ -44,22 +48,58 @@ const trackFields = {
 }
 
 const newDeployment = packageRef.extend({
-  containerName: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]+$/, 'Invalid container name'),
+  containerName: z.string().regex(/^[a-z0-9][a-z0-9_-]*$/, 'The stack name may use lowercase letters, digits, - and _'),
   ...trackFields,
-  run: runConfigSchema,
+  stack: stackInput,
 })
 
 async function findDeployment(id: number) {
   return (await db.deployment.findUnique({ where: { id } })) ?? fail(404, 'Deployment not found')
 }
 
-/** Digest of what the container already runs, if it came from this package. */
-async function adoptDigest(containerName: string, image: string) {
-  const container = await docker.inspectContainer(containerName).catch(() => null)
+/** Digest of what already runs under this deployment, if it came from this package. */
+async function adoptDigest(project: string, service: string, containerName: string | undefined, image: string) {
+  const all = await docker.listContainers()
+  const container = serviceContainers(all, project, service)[0] ?? foreignContainers(all, project, [containerName, project])[0]
   if (!container) return null
-  const info = await docker.inspectImage(container.Image)
+  const info = await docker.inspectImage(container.ImageID)
   return info?.RepoDigests?.find((d) => d.startsWith(`${image}@`))?.split('@')[1] ?? null
 }
+
+/** What a compose file declares, so the UI can ask which service and warn before deploying. */
+const compose = new Hono().post(
+  '/inspect',
+  validate(
+    'json',
+    z.object({
+      deploymentId: z.number().int().optional(),
+      project: z.string(),
+      owner: z.string(),
+      packageName: z.string(),
+      stack: stackInput,
+    }),
+  ),
+  async (c) => {
+    const { deploymentId, owner, packageName, stack: input } = c.req.valid('json')
+    const project = projectName(c.req.valid('json').project) || 'stack'
+    const d = deploymentId ? await findDeployment(deploymentId) : undefined
+    const stack = mergeStack(input, d?.stack ? openStack(d.stack) : undefined)
+    const resolved = await resolve({ project, stack }).catch((e) => fail(400, redact((e as Error).message, stack)))
+    const image = imageName(owner, packageName)
+    const service = resolved.services[stack.service] ? stack.service : suggestService(resolved.services, image)
+    const containerName = service ? resolved.services[service]!.container_name : undefined
+    const [missing, all] = await Promise.all([missingNetworks(resolved), docker.listContainers()])
+    // The compose file may have used a secret as a name: never echo it.
+    const hide = (name: string) => redact(name, stack)
+    return c.json({
+      image,
+      service: service ?? null,
+      services: Object.keys(resolved.services).map(hide),
+      networks: externalNetworks(resolved).map((name) => ({ name: hide(name), exists: !missing.includes(name) })),
+      replaces: foreignContainers(all, project, [project, containerName]).map((x) => hide(x.Names[0]!.slice(1))),
+    })
+  },
+)
 
 let failures: number[] = []
 
@@ -185,8 +225,11 @@ const deployments = new Hono()
   .get('/', async (c) => {
     const all = await db.deployment.findMany({ orderBy: { id: 'asc' } })
     return c.json(
-      all.map(({ config: _secret, ...d }) => ({
+      all.map(({ stack, appliedStack, ...d }) => ({
         ...d,
+        configured: !!stack,
+        // Saved files that are not what the running container was deployed with.
+        configPending: !!stack && !!d.currentDigest && stack !== appliedStack,
         image: imageName(d.owner, d.packageName),
         busy: busy.has(d.id),
         updateAvailable: !!d.latestDigest && d.latestDigest !== d.currentDigest,
@@ -194,19 +237,36 @@ const deployments = new Hono()
     )
   })
   .post('/', validate('json', newDeployment), async (c) => {
-    const { run, name, ...data } = c.req.valid('json')
+    const { stack: input, name, ...data } = c.req.valid('json')
     await tokenFor(data.tokenId)
     if (await db.deployment.findUnique({ where: { containerName: data.containerName } })) {
-      fail(409, 'A deployment already manages this container')
+      fail(409, 'A deployment with this name already exists')
     }
-    const currentDigest = await adoptDigest(data.containerName, imageName(data.owner, name))
+    const stack = mergeStack(input)
+    const image = imageName(data.owner, name)
+    const resolved = await validateStack(data.containerName, stack, image)
+    const currentDigest = await adoptDigest(data.containerName, stack.service, resolved.services[stack.service]!.container_name, image)
     const created = await db.deployment.create({
-      data: { ...data, packageName: name, config: encrypt(JSON.stringify(run)), currentDigest },
+      data: { ...data, packageName: name, stack: sealStack(stack), currentDigest },
     })
     // Check before answering so the UI shows the latest version at once; auto deploy runs in the background.
     if (data.autoDeploy) void check(created.id).catch(console.error)
     else await check(created.id)
     return c.json({ id: created.id }, 201)
+  })
+  .get('/:id/stack', idParam, async (c) => {
+    const d = await findDeployment(c.req.valid('param').id)
+    return c.json({ stack: d.stack ? publicStack(openStack(d.stack)) : null })
+  })
+  .put('/:id/stack', idParam, validate('json', stackInput), async (c) => {
+    const { id } = c.req.valid('param')
+    const d = await findDeployment(id)
+    const stored: Stack | undefined = d.stack ? openStack(d.stack) : undefined
+    const stack = mergeStack(c.req.valid('json'), stored)
+    await validateStack(projectName(d.containerName), stack, imageName(d.owner, d.packageName))
+    // New files are a reason to try a failed release again.
+    await db.deployment.update({ where: { id }, data: { stack: sealStack(stack), failedDigest: null, lastError: null } })
+    return c.json({ ok: true })
   })
   .patch('/:id', idParam, validate('json', z.object(trackFields).partial()), async (c) => {
     const { id } = c.req.valid('param')
@@ -235,6 +295,7 @@ const deployments = new Hono()
     const { id } = c.req.valid('param')
     const d = await findDeployment(id)
     if (busy.has(id)) fail(409, 'A deployment is already in progress')
+    if (!d.stack) fail(409, 'Upload a compose file first')
     const token = await tokenFor(d.tokenId)
     const versions = await github.listVersions(
       token.value,
@@ -245,7 +306,8 @@ const deployments = new Hono()
     const target = versions.find((v) => v.digest === digest) ?? fail(404, 'That version no longer exists. Check again.')
     if (busy.has(id)) fail(409, 'A deployment is already in progress') // may have started meanwhile
     // Choosing another version than the tracked one pins it; otherwise auto deploy would undo the choice.
-    const pinned = d.autoDeploy && !!d.latestDigest && target.digest !== d.latestDigest
+    // Redeploying the current one (to apply new files) is not choosing a version.
+    const pinned = d.autoDeploy && !!d.latestDigest && target.digest !== d.latestDigest && target.digest !== d.currentDigest
     if (pinned) await db.deployment.update({ where: { id }, data: { autoDeploy: false } })
     void deploy(id, target, 'manual')
     return c.json({ pinned }, 202)
@@ -291,21 +353,19 @@ const api = new Hono()
   .route('/tokens', tokens)
   .route('/deployments', deployments)
   .route('/settings', settings)
+  .route('/compose', compose)
   .get('/packages', async (c) => c.json(await selectedPackages()))
   .get('/versions', validate('query', packageRef), async (c) => {
     const { tokenId, owner, ownerType, name } = c.req.valid('query')
     const token = await tokenFor(tokenId)
     return c.json(await github.listVersions(token.value, { login: token.login, owner, ownerType }, name))
   })
-  .get('/containers', async (c) => {
-    const containers = await docker.listContainers()
-    return c.json(containers.map((x) => ({ name: x.Names[0]!.slice(1), image: x.Image, state: x.State })))
-  })
 
 export const app = new Hono().route('/api', api)
 
 app.onError((error, c) => {
   if (error instanceof HTTPException) return c.json({ error: error.message }, error.status)
+  if (error instanceof StackError) return c.json({ error: error.message }, 400)
   // A bad GitHub token must not look like an expired app session.
   if (error instanceof github.GitHubError) return c.json({ error: error.message }, 502)
   console.error(error)

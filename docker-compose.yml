@@ -7,8 +7,12 @@ services:
       - "3000:3000"
     environment:
       APP_PASSWORD: ${APP_PASSWORD:?set APP_PASSWORD in .env}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:-}
       CHECK_INTERVAL_SECONDS: ${CHECK_INTERVAL_SECONDS:-300}
       COOKIE_SECURE: ${COOKIE_SECURE:-true}
+    # Decrypted deployment files are written here for the moment Compose reads them: keep it in memory.
+    tmpfs:
+      - /tmp
     volumes:
       - data:/data
       - /var/run/docker.sock:/var/run/docker.sock

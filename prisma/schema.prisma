@@ -37,11 +37,12 @@ model Deployment {
   owner         String
   ownerType     String
   packageName   String
-  containerName String    @unique
+  containerName String    @unique // compose project name
   trackMode     String // "tag" | "semver" | "newest"
   trackTag      String    @default("latest")
   autoDeploy    Boolean   @default(false)
-  config        String // encrypted JSON: ports, env, volumes, network, restart
+  stack         String? // encrypted JSON: compose file, service, .env variables
+  appliedStack  String? // the stack of the last successful deploy, used for rollback
   currentDigest String?
   currentTags   String?
   latestDigest  String?
