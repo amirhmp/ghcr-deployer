@@ -3,24 +3,15 @@ services:
     build: .
     image: ghcr-deployer:local
     restart: unless-stopped
-    # Not published on the host. nginx reaches it as http://ghcr-deployer:3000 over the proxy network.
-    expose:
-      - '3000'
+    ports:
+      - "3000:3000"
     environment:
       APP_PASSWORD: ${APP_PASSWORD:?set APP_PASSWORD in .env}
       CHECK_INTERVAL_SECONDS: ${CHECK_INTERVAL_SECONDS:-300}
       COOKIE_SECURE: ${COOKIE_SECURE:-true}
     volumes:
       - data:/data
-      # Gives the app full control of this Docker host.
       - /var/run/docker.sock:/var/run/docker.sock
-    networks:
-      - proxy
 
 volumes:
   data:
-
-networks:
-  proxy:
-    external: true
-    name: proxy
