@@ -3,3 +3,4 @@ dist
 data
 .env
 src/server/generated
+project.zip

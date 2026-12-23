@@ -11,7 +11,8 @@
     "build": "prisma generate && tsc --noEmit && vite build && esbuild src/server/index.ts --bundle --platform=node --format=esm --packages=external --outfile=dist/server/index.js",
     "start": "node dist/server/index.js",
     "test": "tsx test/e2e.ts",
-    "release": "bun scripts/release.js"
+    "release": "bun scripts/release.js",
+    "zip": "bun scripts/zip.mjs"
   },
   "license": "MIT",
   "dependencies": {
@@ -45,6 +46,7 @@
     "@types/react-dom": "^19.3.0",
     "@types/semver": "^7.8.0",
     "@vitejs/plugin-react": "^6.3.1",
+    "archiver": "^8.0.0",
     "esbuild": "^0.28.2",
     "git-cliff": "^2.10.0",
     "tailwindcss": "^4.3.5",
