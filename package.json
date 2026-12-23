@@ -1,6 +1,6 @@
 {
   "name": "ghcr-deployer",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Redeploy Docker containers when new GHCR images are published",
   "scripts": {
     "dev:server": "tsx watch --env-file=.env src/server/index.ts",
