@@ -1,0 +1,71 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/server/generated"
+}
+
+datasource db {
+  provider = "sqlite"
+}
+
+model Token {
+  id          Int          @id @default(autoincrement())
+  label       String
+  login       String
+  scopes      String
+  secret      String // AES-256-GCM encrypted PAT
+  createdAt   DateTime     @default(now())
+  repos       Repo[]
+  deployments Deployment[]
+}
+
+model Repo {
+  id        Int     @id @default(autoincrement())
+  tokenId   Int
+  token     Token   @relation(fields: [tokenId], references: [id], onDelete: Cascade)
+  fullName  String
+  owner     String
+  ownerType String // "User" | "Organization"
+  private   Boolean
+
+  @@unique([tokenId, fullName])
+}
+
+model Deployment {
+  id            Int       @id @default(autoincrement())
+  tokenId       Int
+  token         Token     @relation(fields: [tokenId], references: [id], onDelete: Cascade)
+  owner         String
+  ownerType     String
+  packageName   String
+  containerName String    @unique
+  trackMode     String // "tag" | "semver" | "newest"
+  trackTag      String    @default("latest")
+  autoDeploy    Boolean   @default(false)
+  config        String // encrypted JSON: ports, env, volumes, network, restart
+  currentDigest String?
+  currentTags   String?
+  latestDigest  String?
+  latestTags    String?
+  failedDigest  String?
+  lastError     String?
+  lastCheckedAt DateTime?
+  createdAt     DateTime  @default(now())
+  events        Event[]
+}
+
+model Event {
+  id           Int        @id @default(autoincrement())
+  deploymentId Int
+  deployment   Deployment @relation(fields: [deploymentId], references: [id], onDelete: Cascade)
+  digest       String
+  tags         String
+  trigger      String // "manual" | "auto"
+  status       String // "success" | "rolled_back" | "failed"
+  message      String
+  createdAt    DateTime   @default(now())
+}
+
+model Setting {
+  key   String @id
+  value String
+}
