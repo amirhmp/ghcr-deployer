@@ -1,6 +1,6 @@
 import * as Tabs from '@radix-ui/react-tabs'
 import { useMutation, useQuery } from '@tanstack/react-query'
-import { Container, LogOut } from 'lucide-react'
+import { LogOut } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { api, client, unwrap } from './api'
 import { ThemeToggle } from './components/ThemeToggle'
@@ -30,7 +30,7 @@ function Login() {
           }}
         >
           <h1 className="flex items-center gap-2 text-lg font-semibold">
-            <Container className="size-5" /> GHCR Deployer
+            <img src="/icons/icon-64x64.png" alt="" className="size-7" /> GHCR Deployer
           </h1>
           <Input type="password" aria-label="Password" placeholder="Password" autoFocus value={password} onChange={(e) => setPassword(e.target.value)} />
           <Button type="submit" disabled={!password || login.isPending}>Sign in</Button>
@@ -75,7 +75,7 @@ export function App() {
     >
       <header className="mb-4 flex items-center justify-between">
         <h1 className="flex items-center gap-2 text-lg font-semibold">
-          <Container className="size-5" /> GHCR Deployer
+          <img src="/icons/icon-64x64.png" alt="" className="size-7" /> GHCR Deployer
         </h1>
         <div className="flex items-center gap-1">
           <ThemeToggle />
